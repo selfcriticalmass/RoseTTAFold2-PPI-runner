@@ -129,95 +129,123 @@ chk_fn = args.model_file
 input_fn = args.list_fn
 device = args.device or pick_device()
 print(f"Using device: {device}")
-model = RF2trackModule().to(device)
+try:
+    model = RF2trackModule().to(device)
+except Exception as e:
+    print(f"Failed to initialize model on {device}: {e}", file=sys.stderr)
+    sys.exit(1)
 
 map_location = {f"cuda:{i}": device for i in range(torch.cuda.device_count())}
 if device.startswith("cuda") and not map_location:
     map_location = {"cuda:0": device}
-checkpoint = load_checkpoint(chk_fn, map_location)
-model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+try:
+    checkpoint = load_checkpoint(chk_fn, map_location)
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+except Exception as e:
+    print(f"Failed to load checkpoint {chk_fn}: {e}", file=sys.stderr)
+    sys.exit(1)
 
 results = {}
-fp = open(input_fn, "r")
-lp = open(input_fn + ".log", "w")
-lp.write("Input_MSA\tInteraction_probability\tCompute_time\n")
 model.eval()
 table = str.maketrans(dict.fromkeys(string.ascii_lowercase))
-for line_number, line in enumerate(fp, start=1):
-    words = line.split()
-    if not words:
-        continue
-    if len(words) != 2:
-        lp.write(f"line {line_number} error! It does not have two columns\n")
-        continue
-    pair = words[0]
+with open(input_fn, "r") as fp, open(input_fn + ".log", "w") as lp:
+    lp.write("Input_MSA\tInteraction_probability\tCompute_time\n")
+    for line_number, line in enumerate(fp, start=1):
+        words = line.split()
+        if not words:
+            continue
+        if len(words) != 2:
+            lp.write(f"line {line_number} error! It does not have two columns\n")
+            continue
+        pair = words[0]
 
-    msa = []
-    seq_line = []
-    with open(pair) as f_ent:
-        for raw_line in f_ent:
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            if raw_line[0] == ">":
-                if seq_line:
+        try:
+            msa = []
+            seq_line = []
+            with open(pair) as f_ent:
+                for raw_line in f_ent:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    if raw_line[0] == ">":
+                        if seq_line:
+                            msa.append("".join(seq_line).translate(table))
+                            seq_line = []
+                            if len(msa) >= num_seqs:
+                                break
+                        continue
+                    seq_line.append(raw_line)
+                if seq_line and len(msa) < num_seqs:
                     msa.append("".join(seq_line).translate(table))
-                    seq_line = []
-                    if len(msa) >= num_seqs:
-                        break
-                continue
-            seq_line.append(raw_line)
-        if seq_line and len(msa) < num_seqs:
-            msa.append("".join(seq_line).translate(table))
 
-    t_length = len(msa[0])
-    L1 = int(words[1])
-    L2 = t_length - int(words[1])
-    msa = np.array([list(s) for s in msa], dtype="|S1").view(np.uint8)
-    alphabet = np.array(list("ARNDCQEGHILKMFPSTWYVX-"), dtype="|S1").view(np.uint8)
-    for i in range(alphabet.shape[0]):
-        msa[msa == alphabet[i]] = i
-    msa[msa > 21] = 21
+            if not msa:
+                raise ValueError("MSA file contains no sequences")
 
-    startT = time.time()
-    network_input = prep_input(msa, L1, L2, device)
-    with torch.no_grad():
-        output_i = (None, None)
-        for i_cycle in range(N_cycle):
-            if i_cycle < N_cycle - 1:
-                return_raw = True
-            else:
-                return_raw = False
-            input_i = _get_model_input(
-                network_input, output_i, return_raw=return_raw, use_checkpoint=True
+            t_length = len(msa[0])
+            L1 = int(words[1])
+            L2 = t_length - int(words[1])
+            msa = np.array([list(s) for s in msa], dtype="|S1").view(np.uint8)
+            alphabet = np.array(list("ARNDCQEGHILKMFPSTWYVX-"), dtype="|S1").view(
+                np.uint8
             )
-            output_i = model(**input_i)
-            if i_cycle < N_cycle - 1:
-                continue
+            for i in range(alphabet.shape[0]):
+                msa[msa == alphabet[i]] = i
+            msa[msa > 21] = 21
 
-            logit_dist = output_i[0][0]
-            prob_dist = torch.nn.Softmax(dim=1)(logit_dist)
-            p_bind = prob_dist[:, :20].sum(dim=1)  # (B, L, L)
-            p_bind = p_bind * (1.0 - network_input["same_chain"].float())  # (B, L, L)
-            p_bind = torch.nn.MaxPool2d(p_bind.shape[1:])(p_bind).view(-1)
-            p_bind = torch.clamp(p_bind, min=0.0, max=1.0)
-            _, N_seq, N_res = network_input["msa_orig"].shape
-            prob = np.sum(
-                prob_dist[0].permute(1, 2, 0).detach().cpu().numpy()[:L1, L1:, :20],
-                axis=-1,
-            ).astype(np.float16)
+            startT = time.time()
+            network_input = prep_input(msa, L1, L2, device)
+            with torch.no_grad():
+                output_i = (None, None)
+                for i_cycle in range(N_cycle):
+                    if i_cycle < N_cycle - 1:
+                        return_raw = True
+                    else:
+                        return_raw = False
+                    input_i = _get_model_input(
+                        network_input,
+                        output_i,
+                        return_raw=return_raw,
+                        use_checkpoint=True,
+                    )
+                    output_i = model(**input_i)
+                    if i_cycle < N_cycle - 1:
+                        continue
 
-            results[pair] = prob
-            endT = time.time()
-            lp.write(
-                pair
-                + "\t"
-                + str(round(p_bind.item(), 6))
-                + "\t"
-                + str(round(endT - startT, 6))
-                + "\n"
-            )
+                    logit_dist = output_i[0][0]
+                    prob_dist = torch.nn.Softmax(dim=1)(logit_dist)
+                    p_bind = prob_dist[:, :20].sum(dim=1)  # (B, L, L)
+                    p_bind = p_bind * (
+                        1.0 - network_input["same_chain"].float()
+                    )  # (B, L, L)
+                    p_bind = torch.nn.MaxPool2d(p_bind.shape[1:])(p_bind).view(-1)
+                    p_bind = torch.clamp(p_bind, min=0.0, max=1.0)
+                    _, N_seq, N_res = network_input["msa_orig"].shape
+                    prob = np.sum(
+                        prob_dist[0]
+                        .permute(1, 2, 0)
+                        .detach()
+                        .cpu()
+                        .numpy()[:L1, L1:, :20],
+                        axis=-1,
+                    ).astype(np.float16)
+
+                    results[pair] = prob
+                    endT = time.time()
+                    lp.write(
+                        pair
+                        + "\t"
+                        + str(round(p_bind.item(), 6))
+                        + "\t"
+                        + str(round(endT - startT, 6))
+                        + "\n"
+                    )
+                    lp.flush()
+                    np.savez_compressed(input_fn + ".npz", **results)
+        except Exception as e:
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            lp.write(pair + "\tFAILED\t" + str(e) + "\n")
+            print(f"line {line_number} FAILED: {pair} - {e}", file=sys.stderr)
+            continue
 np.savez_compressed(input_fn + ".npz", **results)
-lp.close()
-fp.close()
 print(input_fn, "done")
