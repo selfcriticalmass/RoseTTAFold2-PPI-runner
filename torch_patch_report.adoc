@@ -1,0 +1,94 @@
+= Torch Patch Report
+
+== Summary
+
+The original failure was a PyTorch checkpoint-loading compatibility issue, and it has been fixed.
+
+The root cause was a change in newer PyTorch versions where `torch.load()` now defaults to `weights_only=True`. The RoseTTAFold2-PPI code was written against the older behavior and expected full checkpoint unpickling.
+
+== Environment
+
+* Python: `3.12.12`
+* Torch: `2.11.0+cu130`
+* Package manager: `uv`
+
+== Original Error
+
+The failing call was in `RoseTTAFold2-PPI/src/predict_list_PPI.py` and produced an `_pickle.UnpicklingError` indicating that weights-only loading failed.
+
+This is consistent with the newer `torch.load()` default behavior.
+
+== Fix Applied
+
+I patched checkpoint loading to explicitly use:
+
+[source,python]
+----
+torch.load(..., weights_only=False)
+----
+
+with a fallback for older Torch versions that do not support the `weights_only` argument.
+
+Updated files:
+
+* `RoseTTAFold2-PPI/src/predict_list_PPI.py`
+* `RoseTTAFold2-PPI/src/train.py`
+
+Relevant locations:
+
+* `RoseTTAFold2-PPI/src/predict_list_PPI.py:13-17`
+* `RoseTTAFold2-PPI/src/predict_list_PPI.py:112`
+* `RoseTTAFold2-PPI/src/train.py:44-48`
+* `RoseTTAFold2-PPI/src/train.py:219`
+
+== Verification
+
+I reran the bundled example under `uv` and confirmed that the model checkpoint now loads successfully.
+
+== Additional Issue Found
+
+After the Torch fix, a separate example-data issue appeared.
+
+The file `RoseTTAFold2-PPI/examples/segment_pairs_input` referenced paths under `segment_paired_msas_new/`, but the repository actually contains the example paired MSAs under `segment_paired_msas/`.
+
+I corrected those paths in:
+
+* `RoseTTAFold2-PPI/examples/segment_pairs_input:1-5`
+
+This second issue was not related to PyTorch.
+
+== Successful Run
+
+The following command completed successfully:
+
+[source,bash]
+----
+cd RoseTTAFold2-PPI/examples
+uv run python ../src/predict_list_PPI.py -list_fn segment_pairs_input -model_file ../src/models/RF2-PPI.pt
+----
+
+Output:
+
+[source,text]
+----
+segment_pairs_input done
+----
+
+== Important Note
+
+The original command run from the repository root is brittle for the bundled example because:
+
+* `segment_pairs_input` lives under `RoseTTAFold2-PPI/examples`
+* the paths inside that file are relative to the `examples` directory
+
+For the bundled example, the recommended invocation is:
+
+[source,bash]
+----
+cd RoseTTAFold2-PPI/examples
+uv run python ../src/predict_list_PPI.py -list_fn segment_pairs_input -model_file ../src/models/RF2-PPI.pt
+----
+
+== Conclusion
+
+This was a simple Torch compatibility problem and did not require a broader rewrite. The main code fix was to restore the old checkpoint-loading behavior explicitly. After that, the only remaining blocker was a stale example input path, which was also fixed.
